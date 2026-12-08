@@ -40,6 +40,11 @@ services:
     volumes:
       - ./backend:/app
       - ./data/garmin:/data/garmin:ro
+      - /var/run/docker.sock:/var/run/docker.sock
+      - /home/raphael56/.ssh:/root/.ssh:ro
+      - /mnt/data:/mnt/data:ro
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     ports:
       - "8080:8080"
     networks:
@@ -81,9 +86,15 @@ services:
       GARMIN_PASSWORD: ${GARMIN_PASSWORD:-}
       BACKEND_URL: http://backend:8080
       SYNC_INTERVAL: "30"
+      GARMIN_TOKEN_DIR: /garmin_tokens
+    volumes:
+      - garmin-tokens:/garmin_tokens
     networks:
       - alfred-net
 
 networks:
   alfred-net:
     driver: bridge
+
+volumes:
+  garmin-tokens:
