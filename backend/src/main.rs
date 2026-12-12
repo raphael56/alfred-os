@@ -9,7 +9,7 @@ mod api;
 mod auth;
 mod embedding;
 
-use api::{tasks, metrics, sync, knowledge, alerts, settings, report, history};
+use api::{tasks, metrics, sync, knowledge, alerts, settings, report, history, network, terminal};
 
 #[tokio::main]
 async fn main() {
@@ -34,6 +34,7 @@ async fn main() {
             settings::get_settings, settings::update_settings,
             report::weekly_report, report::export_csv,
             history::metric_history,
+            network::get_network_status,
         ),
         components(schemas(
             tasks::Task, tasks::CreateTask, tasks::UpdateTask,
@@ -73,6 +74,8 @@ async fn main() {
         .route("/report/weekly", get(report::weekly_report))
         .route("/export/csv", get(report::export_csv))
         .route("/metrics/history", get(history::metric_history))
+        .route("/network/status", get(network::get_network_status))
+        .route("/terminal/ws", get(terminal::ws_terminal))
         .layer(middleware::from_fn(auth::auth_middleware))
         .layer(CorsLayer::permissive())
         .with_state(pool);

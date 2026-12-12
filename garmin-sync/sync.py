@@ -7,9 +7,9 @@ and POSTs it to the backend /sync/garmin endpoint.
 import os
 import sys
 import time
-import json
 import logging
-from datetime import datetime
+from datetime import datetime, timedelta
+from pathlib import Path
 
 import requests
 from garminconnect import Garmin
@@ -25,17 +25,32 @@ GARMIN_EMAIL = os.environ.get("GARMIN_EMAIL", "")
 GARMIN_PASSWORD = os.environ.get("GARMIN_PASSWORD", "")
 BACKEND_URL = os.environ.get("BACKEND_URL", "http://backend:8080")
 SYNC_INTERVAL = int(os.environ.get("SYNC_INTERVAL", "30"))  # minutes
+TOKEN_DIR = os.environ.get("GARMIN_TOKEN_DIR", "/tmp/garth_tokens")
 
 MAX_RETRIES = 3
 RETRY_DELAY = 30  # seconds
 
 
 def garmin_login() -> Garmin:
-    """Login to Garmin Connect and return client."""
+    """Login to Garmin Connect, reusing cached tokens when possible."""
+    token_path = Path(TOKEN_DIR)
+    token_path.mkdir(parents=True, exist_ok=True)
+
+    client = Garmin(GARMIN_EMAIL, GARMIN_PASSWORD, prompt_mfa=False)
+
+    # Try to load cached tokens first
+    try:
+        client.login(tokenstore=str(token_path))
+        log.info("Reused cached Garmin session")
+        return client
+    except Exception:
+        pass
+
+    # Full login and save tokens
     log.info("Logging in to Garmin Connect as %s", GARMIN_EMAIL)
-    client = Garmin(GARMIN_EMAIL, GARMIN_PASSWORD)
     client.login()
-    log.info("Login successful")
+    client.garth.dump(str(token_path))
+    log.info("Login successful, tokens cached")
     return client
 
 
@@ -78,13 +93,28 @@ def fetch_garmin_data(client: Garmin) -> dict:
     except Exception as e:
         log.warning("Failed to fetch sleep data: %s", e)
 
-    # Training status (VO2max, training load)
+    # VO2max via max metrics (plus fiable que training_status)
+    try:
+        max_metrics = client.get_max_metrics(today)
+        if max_metrics:
+            vo2max = 0.0
+            for entry in max_metrics:
+                if isinstance(entry, dict):
+                    v = entry.get("generic", {}).get("vo2MaxPreciseValue") \
+                        or entry.get("generic", {}).get("vo2MaxValue") \
+                        or entry.get("vo2MaxPreciseValue") \
+                        or entry.get("vo2MaxValue")
+                    if v:
+                        vo2max = float(v)
+                        break
+            data["fitness"] = {"vo2max": vo2max}
+    except Exception as e:
+        log.warning("Failed to fetch max metrics (vo2max): %s", e)
+
+    # Training load via training_status
     try:
         ts = client.get_training_status(today)
         if ts:
-            data["fitness"] = {
-                "vo2max": ts.get("vo2MaxValue", 0),
-            }
             data["trainingLoad"] = {
                 "aerobicLow": ts.get("lowAerobicTrainingLoadBalanceRounded", 0),
                 "aerobicHigh": ts.get("highAerobicTrainingLoadBalanceRounded", 0),
@@ -127,10 +157,9 @@ def fetch_garmin_data(client: Garmin) -> dict:
     except Exception as e:
         log.warning("Failed to fetch body composition: %s", e)
 
-    # Weekly stats (approximate from activities)
+    # Weekly stats
     try:
         week_acts = client.get_activities(0, 50)
-        from datetime import timedelta
         week_start = datetime.now() - timedelta(days=7)
         week_km = 0.0
         week_runs = 0
@@ -194,26 +223,25 @@ def main():
     retry_count = 0
 
     while True:
-        # Login if needed
         if client is None:
             try:
                 client = garmin_login()
                 retry_count = 0
             except Exception as e:
                 retry_count += 1
-                log.error("Login failed (attempt %d/%d): %s", retry_count, MAX_RETRIES, e)
+                is_rate_limit = "429" in str(e)
+                wait = 60 * 20 if is_rate_limit else RETRY_DELAY  # 20min si 429
+                log.error("Login failed (attempt %d/%d): %s — waiting %ds", retry_count, MAX_RETRIES, e, wait)
                 if retry_count >= MAX_RETRIES:
-                    log.error("Max retries reached, waiting %d minutes before next attempt", SYNC_INTERVAL)
+                    log.error("Max retries reached, waiting %d minutes", SYNC_INTERVAL)
                     time.sleep(SYNC_INTERVAL * 60)
                     retry_count = 0
                 else:
-                    time.sleep(RETRY_DELAY)
+                    time.sleep(wait)
                 continue
 
-        # Run sync
         success = sync_cycle(client)
         if not success:
-            # Session may have expired, force re-login next cycle
             client = None
 
         log.info("Next sync in %d minutes", SYNC_INTERVAL)
